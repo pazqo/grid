@@ -3625,6 +3625,14 @@ struct PeerPoller {
 }
 
 impl PeerPoller {
+    /// Bound catalog freshness even while TLS material prevents polling.
+    fn expire_catalogs(&self) {
+        self.ctx.peer_providers().expire(
+            std::time::Instant::now(),
+            std::time::Duration::from_secs(self.settings.peer_catalog_ttl_secs),
+        );
+    }
+
     /// Rebuild and poll until shutdown.
     async fn run(mut self) {
         while !self.shutdown.is_triggered() && self.cycle().await {}
@@ -3633,6 +3641,7 @@ impl PeerPoller {
 
     /// One build-and-poll cycle; `false` means shutdown arrived while idle.
     async fn cycle(&mut self) -> bool {
+        self.expire_catalogs();
         let own = Box::pin(sole_own_leaf(&self.client)).await;
         let Some(mut source) = Box::pin(peer_source(
             &self.client,
@@ -3688,6 +3697,7 @@ impl PeerPoller {
                 },
                 () = tokio::time::sleep_until(next) => {},
             }
+            self.expire_catalogs();
             self.poll_once(source).await;
             // Each round is spread apart, so sites that started together do not poll in step.
             next = round_after(next, interval);
@@ -3831,7 +3841,10 @@ impl PeerPoller {
         let reach = reach.held_over(&self.reach, &self.misses);
         let held = self.ctx.peer_providers();
         let catalogs = PeerReach::catalogs(
-            polled.iter().map(String::as_str).filter(|site| held.holds(site)),
+            polled
+                .iter()
+                .map(String::as_str)
+                .filter(|site| held.holds(site) || held.expired(site)),
             &held.verdicts(),
         );
         (reach, catalogs, skipped)
@@ -3898,7 +3911,7 @@ impl PeerPoller {
             return;
         }
         // Catalogs change rarely: a peer's is read when none is held, then every
-        // CATALOG_ROUNDS rounds, within one round. A silent peer keeps what it last served.
+        // CATALOG_ROUNDS rounds, within one round. Only a matching version renews a cached catalog.
         let catalogs = self.ctx.peer_providers();
         let due = self.turn.is_multiple_of(CATALOG_ROUNDS);
         let read_at = &self.catalog_versions;
@@ -3909,6 +3922,14 @@ impl PeerPoller {
                 due,
             )
         };
+        for (site, version) in &versions {
+            if version
+                .as_ref()
+                .is_some_and(|named| self.catalog_versions.get(site) == Some(named))
+            {
+                catalogs.confirm(site, std::time::Instant::now());
+            }
+        }
         let wanted = sites
             .iter()
             .filter(|site| answered.contains_key(&site.name) && (stale(&site.name) || !catalogs.holds(&site.name)));

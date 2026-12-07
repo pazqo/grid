@@ -483,3 +483,24 @@ tests:
           content:
             name: GRID_SIGNALS_MAX_HANDSHAKES_PER_SOURCE
             value: "64"
+
+  - it: configures the peer catalog freshness bound
+    template: templates/deployment.yaml
+    set:
+      grid.id: aws
+      site.name: east
+      signals.enabled: true
+      signals.peerCatalogTtlSeconds: 45
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: GRID_SIGNALS_PEER_CATALOG_TTL_SECS
+            value: "45"
+
+  - it: refuses an unbounded zero peer catalog ttl
+    template: templates/deployment.yaml
+    set:
+      signals.peerCatalogTtlSeconds: 0
+    asserts:
+      - failedTemplate: {}

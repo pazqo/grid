@@ -85,6 +85,7 @@ is described in [Polling Cross-Site Load Signals](../architecture/polling-metric
 | `grid_peer_catalog_total` | counter | `peer`, `outcome` | Reads of the peer's providers catalog: `replaced` when a catalog landed, `failed` when the read did not. |
 | `grid_peer_model_catalog_rejected_total` | counter | `reason` | Peer provider records rejected for invalid model lists, by reason. |
 | `grid_peer_catalog_refused` | gauge | `peer` | 1 while the peer's last admission refused its catalog, which its `CatalogAccepted` condition reads False. |
+| `grid_peer_catalog_expired` | gauge | `peer` | 1 while catalog freshness has expired and the peer contributes no routing candidates. Cleared after a successful catalog read. |
 | `grid_peer_catalog_cut` | gauge | `peer` | 1 while part of the peer's catalog waits past this site's share of the overlay ceiling. |
 
 `grid_peer_model_catalog_rejected_total` counts provider records rejected on

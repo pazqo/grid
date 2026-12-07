@@ -322,6 +322,10 @@ signals:
   # a grid of N sites makes N*(N-1) polls each interval. Empty keeps the operator's 5s.
   peerIntervalSeconds: ""
 
+  # -- Seconds a peer catalog may go without a read or matching version confirmation.
+  # Expired catalogs yield no candidates until read again. Empty keeps the operator's 120s.
+  peerCatalogTtlSeconds: ""
+
   # -- Seconds between scrapes of this site's own EPPs. Local and unicast, so it costs
   # one request per provider per interval. Empty keeps the operator's 1s.
   scrapeIntervalSeconds: ""

@@ -303,6 +303,7 @@ namespace names in `metricsListener.fromNamespaces`, and on OpenShift defaults t
 | `signals.route.rateLimit.concurrentTcp` | int | `10` | Concurrent TCP connections per source IP, in the router. |
 | `signals.route.rateLimit.rateTcp` | int | `20` | TCP connection rate per source IP, in the router's rate window. |
 | `signals.ttlSeconds` | int or string | `""` | Seconds a published site signal is served before it expires, 1 to 99999, as `GRID_SIGNALS_TTL_SECS`. Half of it is the default readiness window, so it applies with signals off too. Empty keeps the operator's 30s. |
+| `signals.peerCatalogTtlSeconds` | int or string | `""` | Peer catalog freshness bound, 1 to 99999 seconds, as `GRID_SIGNALS_PEER_CATALOG_TTL_SECS`. Empty keeps 120 seconds. Expired catalogs stop routing until read again. |
 | `signals.peerIntervalSeconds` | int or string | `""` | Seconds between peer signal polls, 1 to 99999, as `GRID_SIGNALS_PEER_INTERVAL_SECS`. Every site polls every other alive site, so a grid of N sites makes N*(N-1) polls each interval. Empty keeps the operator's own default. |
 | `signals.scrapeIntervalSeconds` | int or string | `""` | Seconds between scrapes of this site's own EPPs. Empty keeps the operator's 1s. |
 | `gateway.address` | string | `""` | Advertised site gateway `host:port` override. Use it when the site gateway Service is not a LoadBalancer. Maps to `GRID_GATEWAY_ADDRESS`. |

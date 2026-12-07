@@ -406,6 +406,15 @@ pub struct SignalsArgs {
     )]
     pub peer_ttl_secs: u64,
 
+    /// How long a peer catalog may go without a read or matching version confirmation, seconds.
+    #[arg(
+        long = "signals-peer-catalog-ttl-secs",
+        env = "GRID_SIGNALS_PEER_CATALOG_TTL_SECS",
+        value_parser = clap::value_parser!(u64).range(1..=99_999),
+        default_value_t = 120
+    )]
+    pub peer_catalog_ttl_secs: u64,
+
     /// Newline-separated signals asked of each peer. Empty asks for everything.
     #[arg(long = "signals-peer-collect", env = "GRID_SIGNALS_PEER_COLLECT", default_value = "")]
     pub peer_collect: String,
@@ -604,6 +613,25 @@ mod tests {
     }
 
     /// The peer endpoint port is a real port.
+    #[test]
+    fn peer_catalog_ttl_is_bounded_and_defaults_to_two_minutes() -> Result<(), clap::Error> {
+        assert_eq!(
+            Cli::try_parse_from(["grid-operator"])?.signals.peer_catalog_ttl_secs,
+            120
+        );
+        for value in ["1", "45", "99999"] {
+            let cli = Cli::try_parse_from(["grid-operator", "--signals-peer-catalog-ttl-secs", value])?;
+            assert_eq!(cli.signals.peer_catalog_ttl_secs.to_string(), value);
+        }
+        for value in ["0", "100000", "-1", "forever"] {
+            assert!(
+                Cli::try_parse_from(["grid-operator", "--signals-peer-catalog-ttl-secs", value]).is_err(),
+                "invalid catalog ttl {value} must be rejected"
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn signals_peer_endpoint_port_refuses_zero() {
         let parse = |value: &str| {

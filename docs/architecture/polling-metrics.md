@@ -225,3 +225,29 @@ Its [status and recovery rules](../reference/crds.md#gateway-age-evidence) prese
 replica evidence across silence, replacement, and operator restart. These
 conditions explain discarded signals; they do not alter network phase or add a
 routing failure mode.
+
+## Peer catalog freshness under Local membership
+
+A short peer outage retains its last provider catalog. The operator withdraws
+its candidates once no successful catalog read or signals response confirming
+that exact catalog version has arrived for 120 seconds. Configure this bound
+with `--signals-peer-catalog-ttl-secs`, `GRID_SIGNALS_PEER_CATALOG_TTL_SECS`, or
+chart value `signals.peerCatalogTtlSeconds` (1–99999 seconds).
+
+The monotonic freshness deadline is checked on poll cycles, including while
+local TLS material is unavailable. Withdrawal takes effect at the next cycle;
+a running poll or catalog-read round can delay that check by its time budget.
+An expired peer cannot reserve shared routing capacity or cluster claims.
+
+`grid_peer_catalog_expired{peer="..."}` reads 1 while candidates are withheld.
+The peer's `CatalogAccepted` condition becomes False with reason
+`CatalogExpired`; `PeerCatalogsAccepted` on the `GridNetwork` becomes False and
+names the expired peers. Expired catalogs stay cached for diagnostics but do
+not route. A successful catalog fetch, even with the same version, restores
+routing; a version header alone cannot restore an expired catalog.
+
+Peers without version headers renew freshness only on successful scheduled
+catalog reads (every sixth poll round). Set the TTL above that refresh cadence
+and its request budgets to avoid unnecessarily withdrawing a healthy legacy
+peer. A changed version whose catalog cannot be read does not renew the old
+catalog. An empty catalog is a successful withdrawal and clears expiry.

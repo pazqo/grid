@@ -91,6 +91,8 @@ static REGISTRY: LazyLock<Registry> = LazyLock::new(|| {
         .unwrap_or_else(|_| std::process::abort());
     r.register(Box::new(PEER_CATALOG_REFUSED.clone()))
         .unwrap_or_else(|_| std::process::abort());
+    r.register(Box::new(PEER_CATALOG_EXPIRED.clone()))
+        .unwrap_or_else(|_| std::process::abort());
     r.register(Box::new(PEER_CATALOG_CUT.clone()))
         .unwrap_or_else(|_| std::process::abort());
     r.register(Box::new(PEER_SIGNALS_REACHABLE.clone()))
@@ -153,6 +155,18 @@ static PEER_CATALOG_REFUSED: LazyLock<IntGaugeVec> = LazyLock::new(|| {
         Opts::new(
             "grid_peer_catalog_refused",
             "1 while the peer's catalog is refused, 0 while it is accepted",
+        ),
+        &["peer"],
+    )
+    .unwrap_or_else(|_| std::process::abort())
+});
+
+/// 1 while routing withholds the peer's catalog because freshness expired.
+static PEER_CATALOG_EXPIRED: LazyLock<IntGaugeVec> = LazyLock::new(|| {
+    IntGaugeVec::new(
+        Opts::new(
+            "grid_peer_catalog_expired",
+            "1 while the peer catalog has expired and yields no candidates",
         ),
         &["peer"],
     )
@@ -392,6 +406,12 @@ pub fn set_peer_catalog_refused(peer: &str, refused: bool) {
     PEER_CATALOG_REFUSED.with_label_values(&[peer]).set(i64::from(refused));
 }
 
+/// Set whether routing withholds `peer`'s catalog because freshness expired.
+pub fn set_peer_catalog_expired(peer: &str, expired: bool) {
+    note_peer(peer, None);
+    PEER_CATALOG_EXPIRED.with_label_values(&[peer]).set(i64::from(expired));
+}
+
 /// Set whether `peer`'s catalog is cut to its share of the overlay ceiling.
 pub fn set_peer_catalog_cut(peer: &str, cut: bool) {
     note_peer(peer, None);
@@ -422,6 +442,7 @@ pub fn forget_peer(peer: &str) {
         &PEER_SIGNALS_REACHABLE,
         &PEER_CATALOG_REFUSED,
         &PEER_CATALOG_CUT,
+        &PEER_CATALOG_EXPIRED,
     ] {
         let _absent = gauge.remove_label_values(&[peer]);
     }

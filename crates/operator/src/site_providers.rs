@@ -6,6 +6,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::{Arc, PoisonError, RwLock},
+    time::{Duration, Instant},
 };
 
 use serde::{Deserialize, Serialize};
@@ -373,8 +374,8 @@ fn interleaved(held: &BTreeMap<String, Vec<WireProvider>>) -> impl Iterator<Item
 
 /// Providers polled from peers, keyed by the peer they were read from.
 ///
-/// Held as served and stamped on read. A silent peer's catalog stays while its
-/// `GridSite` names it, as poll keeps a silent peer's candidates.
+/// Validated on receipt. Expired catalogs remain visible for diagnostics but yield
+/// no candidates until a fresh catalog is received.
 #[derive(Clone, Debug, Default)]
 pub struct PeerProviders(Arc<PeerCatalogs>);
 
@@ -382,7 +383,7 @@ pub struct PeerProviders(Arc<PeerCatalogs>);
 #[derive(Debug, Default)]
 struct PeerCatalogs {
     /// Each peer's catalog, in name order since the records a round returns are read in it.
-    held: RwLock<BTreeMap<String, Vec<crdt::ProviderState>>>,
+    held: RwLock<BTreeMap<String, PeerCatalog>>,
     /// Marked whenever a catalog arrives, changes or is forgotten.
     changed: tokio::sync::watch::Sender<()>,
     /// When each held peer's catalog first arrived, as an order: what the overlay's ceiling
@@ -394,6 +395,17 @@ struct PeerCatalogs {
     /// The verdicts of the last admission, by peer. One operator serves one `GridNetwork`,
     /// so one admission's verdicts are the whole picture.
     verdicts: std::sync::Mutex<HashMap<String, Verdict>>,
+}
+
+/// One peer's last validated catalog and its freshness.
+#[derive(Debug)]
+struct PeerCatalog {
+    /// Validated providers, including an empty catalog after a withdrawal.
+    providers: Vec<crdt::ProviderState>,
+    /// Last catalog read or matching version confirmation, on a monotonic clock.
+    confirmed: Instant,
+    /// Whether routing waits for a successful catalog read.
+    expired: bool,
 }
 
 /// What the last admission said of a peer's catalog, when it said anything.
@@ -472,10 +484,19 @@ impl PeerProviders {
             .collect();
         let changed = {
             let mut held = self.0.held.write().unwrap_or_else(PoisonError::into_inner);
-            let changed = held.get(site) != Some(&providers);
-            if changed {
-                held.insert(site.to_owned(), providers);
-            }
+            let changed = held
+                .get(site)
+                .is_none_or(|held| held.expired || held.providers != providers);
+            held.insert(
+                site.to_owned(),
+                PeerCatalog {
+                    providers,
+                    confirmed: Instant::now(),
+                    expired: false,
+                },
+            );
+            drop(held);
+            crate::metrics::set_peer_catalog_expired(site, false);
             changed
         };
         let mut arrived = self.0.arrived.lock().unwrap_or_else(PoisonError::into_inner);
@@ -488,6 +509,53 @@ impl PeerProviders {
         if changed {
             self.0.changed.send_replace(());
         }
+    }
+
+    /// Renew an unexpired catalog after the peer confirms its exact cached version.
+    /// Expired catalogs require a fresh read, even if the version has not changed.
+    pub fn confirm(&self, site: &str, now: Instant) {
+        if let Some(catalog) = self
+            .0
+            .held
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_mut(site)
+            && !catalog.expired
+        {
+            catalog.confirmed = now;
+        }
+    }
+
+    /// Withhold catalogs unconfirmed for `ttl`, notifying routing once per expiry.
+    pub fn expire(&self, now: Instant, ttl: Duration) {
+        let mut changed = false;
+        let mut held = self.0.held.write().unwrap_or_else(PoisonError::into_inner);
+        for (site, catalog) in held.iter_mut() {
+            if !catalog.expired && now.saturating_duration_since(catalog.confirmed) >= ttl {
+                catalog.expired = true;
+                crate::metrics::set_peer_catalog_expired(site, true);
+                tracing::warn!(
+                    peer = site,
+                    "peer catalog expired; candidates withheld until a fresh read"
+                );
+                changed = true;
+            }
+        }
+        drop(held);
+        if changed {
+            self.0.changed.send_replace(());
+        }
+    }
+
+    /// Whether this peer's cached catalog has expired.
+    #[must_use]
+    pub fn expired(&self, site: &str) -> bool {
+        self.0
+            .held
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(site)
+            .is_some_and(|catalog| catalog.expired)
     }
 
     /// How many peers the `GridSite`s declare, which the overlay's ceiling is shared among.
@@ -531,7 +599,8 @@ impl PeerProviders {
             .held
             .read()
             .unwrap_or_else(PoisonError::into_inner)
-            .contains_key(site)
+            .get(site)
+            .is_some_and(|catalog| !catalog.expired)
     }
 
     /// [`Self::admit`] with no cluster bound to a site.
@@ -554,8 +623,10 @@ impl PeerProviders {
         let held = self.0.held.read().unwrap_or_else(PoisonError::into_inner);
         let in_network: Vec<(&String, &crdt::ProviderState)> = held
             .iter()
-            .flat_map(|(site, providers)| {
-                providers
+            .filter(|(_, catalog)| !catalog.expired)
+            .flat_map(|(site, catalog)| {
+                catalog
+                    .providers
                     .iter()
                     .filter(|provider| provider.network_id == network)
                     .map(move |provider| (site, provider))
@@ -581,7 +652,19 @@ impl PeerProviders {
     /// overlay's ceiling, or leaving another peer short by taking the ceiling's remainder.
     #[must_use]
     pub fn verdicts(&self) -> HashMap<String, Verdict> {
-        self.0.verdicts.lock().unwrap_or_else(PoisonError::into_inner).clone()
+        let held = self.0.held.read().unwrap_or_else(PoisonError::into_inner);
+        let mut verdicts = self.0.verdicts.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        for (site, _) in held.iter().filter(|(_, catalog)| catalog.expired) {
+            verdicts.insert(
+                site.clone(),
+                Verdict::refused(
+                    "CatalogExpired",
+                    "catalog freshness expired; awaiting a successful catalog read".to_owned(),
+                ),
+            );
+        }
+        drop(held);
+        verdicts
     }
 
     /// Share the overlay's candidate ceiling among the peers: each is owed the ceiling divided
@@ -1111,6 +1194,112 @@ mod tests {
     }
 
     #[test]
+    fn catalog_expiry_withholds_routes_and_reports_until_a_fresh_read() {
+        let peers = PeerProviders::default();
+        peers.replace("expiry-east", vec![wire("old", &[])]);
+        let confirmed = peers.0.held.read().unwrap_or_else(PoisonError::into_inner)["expiry-east"].confirmed;
+        let ttl = Duration::from_secs(120);
+        let changed = peers.0.changed.subscribe();
+        peers.expire(confirmed + Duration::from_secs(119), ttl);
+        assert_eq!(
+            peers.remote_for("net", &HashSet::new()).len(),
+            1,
+            "brief outages retain routes"
+        );
+        assert!(!changed.has_changed().unwrap_or_else(|_| std::process::abort()));
+
+        peers.expire(confirmed + ttl, ttl);
+        assert!(
+            changed.has_changed().unwrap_or_else(|_| std::process::abort()),
+            "expiry wakes routing"
+        );
+        assert!(
+            !peers.holds("expiry-east"),
+            "expired peers must trigger a catalog fetch"
+        );
+        assert!(
+            peers.remote_for("net", &HashSet::new()).is_empty(),
+            "expired models cannot route"
+        );
+        let verdicts = peers.verdicts();
+        let status = crate::peer_reach::PeerReach::catalogs(["expiry-east"], &verdicts);
+        let condition = status
+            .condition(&[], "2026-12-07T00:00:00Z", None)
+            .unwrap_or_else(|| std::process::abort());
+        assert_eq!(condition.status, crate::crd::inference_provider::ConditionStatus::False);
+        assert_eq!(condition.reason, "CatalogsRefused");
+        assert!(
+            condition.message.contains("expiry-east"),
+            "the network condition names expired peers"
+        );
+        assert_eq!(verdicts["expiry-east"].reason(), "CatalogExpired");
+
+        peers.confirm("expiry-east", confirmed + ttl);
+        assert!(
+            peers.expired("expiry-east"),
+            "a version confirmation cannot restore expired models"
+        );
+        peers.replace("expiry-east", vec![wire("new", &[])]);
+        let restored = peers.remote_for("net", &HashSet::new());
+        assert_eq!(restored.len(), 1);
+        assert_eq!(
+            restored.first().map(|provider| provider.provider_id.as_str()),
+            Some("new")
+        );
+        assert!(!peers.expired("expiry-east"));
+        assert!(
+            !peers.verdicts().contains_key("expiry-east"),
+            "recovery clears the expiry verdict"
+        );
+    }
+
+    #[test]
+    fn matching_version_confirmation_renews_catalog_without_changing_routes() {
+        let peers = PeerProviders::default();
+        peers.replace("east", vec![wire("a", &[])]);
+        let confirmed = peers.0.held.read().unwrap_or_else(PoisonError::into_inner)["east"].confirmed;
+        let changed = peers.0.changed.subscribe();
+        peers.confirm("east", confirmed + Duration::from_secs(100));
+        peers.expire(confirmed + Duration::from_secs(120), Duration::from_secs(120));
+        assert!(peers.holds("east"), "matching versions renew the cached catalog");
+        assert!(
+            !changed.has_changed().unwrap_or_else(|_| std::process::abort()),
+            "confirmation needs no render"
+        );
+        peers.expire(confirmed + Duration::from_secs(220), Duration::from_secs(120));
+        assert!(peers.expired("east"), "expiry follows the most recent confirmation");
+        let expired_changes = peers.0.changed.subscribe();
+        peers.expire(confirmed + Duration::from_secs(300), Duration::from_secs(120));
+        assert!(
+            !expired_changes.has_changed().unwrap_or_else(|_| std::process::abort()),
+            "expiry notifies once"
+        );
+        peers.retain_sites(|_| false);
+        assert!(!peers.expired("east"), "removing a peer removes its expiry state");
+        assert!(peers.verdicts().is_empty());
+    }
+
+    #[test]
+    fn expired_catalogs_cannot_reserve_shared_capacity_or_cluster_claims() {
+        let peers = east_west_north();
+        let confirmed = peers.0.held.read().unwrap_or_else(PoisonError::into_inner)["east"].confirmed;
+        peers.confirm("west", confirmed + Duration::from_secs(100));
+        peers.confirm("north", confirmed + Duration::from_secs(100));
+        peers.expire(confirmed + Duration::from_secs(120), Duration::from_secs(120));
+        assert_eq!(
+            routed_candidates(&peers),
+            BTreeMap::from([("west".to_owned(), 640), ("north".to_owned(), 1)]),
+            "expired peers cannot reserve slots from fresh peers"
+        );
+        peers.replace("west", vec![wire("e0", &[])]);
+        assert_eq!(
+            peers.remote_for("net", &HashSet::new()).len(),
+            2,
+            "expired cluster claims cannot block fresh peers"
+        );
+    }
+
+    #[test]
     fn peer_models_reject_embedded_control_characters() {
         let counter = peer_rejection_counter();
         for control in ['\n', '\r', '\t', '\0', '\u{1b}', '\u{7f}', '\u{85}', '\u{9f}'] {
@@ -1458,7 +1647,9 @@ mod tests {
             "receipt must count the rejected record once"
         );
         assert_eq!(
-            peers.0.held.read().unwrap_or_else(PoisonError::into_inner)["east"].len(),
+            peers.0.held.read().unwrap_or_else(PoisonError::into_inner)["east"]
+                .providers
+                .len(),
             1,
             "only validated records may enter the cache"
         );

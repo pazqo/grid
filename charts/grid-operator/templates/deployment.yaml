@@ -224,6 +224,10 @@ spec:
             - name: GRID_SIGNALS_PEER_ENDPOINT_PORT
               value: {{ . | quote }}
             {{- end }}
+            {{- with .Values.signals.peerCatalogTtlSeconds }}
+            - name: GRID_SIGNALS_PEER_CATALOG_TTL_SECS
+              value: {{ . | quote }}
+            {{- end }}
             {{- with .Values.signals.peerIntervalSeconds }}
             - name: GRID_SIGNALS_PEER_INTERVAL_SECS
               value: {{ . | quote }}

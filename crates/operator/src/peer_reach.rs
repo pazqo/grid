@@ -307,7 +307,7 @@ impl PeerReach {
             .values()
             .filter(|judged| !matches!(judged, Judged::Awaiting | Judged::EgressOnly | Judged::Skipped))
             .count();
-        let (status, reason, message) = if failing == 0 {
+        let (status, reason, mut message) = if failing == 0 {
             (ConditionStatus::True, self.kind.type_, self.kind.clear.to_owned())
         } else {
             (
@@ -316,6 +316,18 @@ impl PeerReach {
                 format!("{failing} of {checked} {}", self.kind.counted),
             )
         };
+        let mut expired: Vec<&str> = self
+            .peers
+            .iter()
+            .filter_map(|(peer, judged)| {
+                matches!(judged, Judged::Failing("CatalogExpired", _)).then_some(peer.as_str())
+            })
+            .collect();
+        if !expired.is_empty() {
+            expired.sort_unstable();
+            message.push_str("; expired catalogs: ");
+            message.push_str(&expired.join(", "));
+        }
         stamp(
             current,
             (self.kind.type_, status, reason, message),
